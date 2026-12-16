@@ -1,0 +1,248 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Thin Cloud Build adapter delegating all build and deploy logic to the
+# CI/CD-agnostic scripts under scripts/ci/ (see docs/ci-cd.md for adapting to
+# GitHub Actions, GitLab CI, Jenkins, or local Docker via --runner local).
+#
+# _BUILD_TARGET controls which components are built/deployed (comma-separated):
+#   all      - build and deploy everything (default)
+#   viewer   - foldrun-viewer Cloud Run service
+#   launcher - batch-launcher container
+#   af2      - alphafold-components container
+#   of3      - openfold3-components container
+#   boltz2   - boltz2-components container
+#   esmfold2 - esmfold2-components container
+#   agent    - Agent Runtime only (no container rebuilds)
+#   analysis - foldrun-analysis-job Cloud Run Job
+#
+# The agent is automatically included whenever viewer, launcher, af2, of3,
+# boltz2, esmfold2, or agent is in the target list unless _SKIP_AGENT=true.
+# Examples:
+#   _BUILD_TARGET=of3                      # rebuild OF3 container + redeploy agent
+#   _BUILD_TARGET=agent                    # redeploy agent only, no container rebuilds
+#   _BUILD_TARGET=viewer,_SKIP_AGENT=true  # rebuild and deploy viewer only
+#   _BUILD_TARGET=of3,viewer               # rebuild OF3 + viewer + redeploy agent
+#   _BUILD_TARGET=analysis                 # rebuild and update analysis job only
+#
+# Worker sizing: machineType and diskSizeGb are intentionally omitted from options
+# below so this config works unchanged on both default and private worker pools.
+#   Default pool (passed automatically by deploy-all.sh):
+#     --region=<REGION> --machine-type=e2-highcpu-8 --disk-size=200GB
+#   Private worker pool (configure >=8 vCPUs and >=200 GB disk on the pool):
+#     --region=<POOL_REGION> --worker-pool=projects/<PROJECT>/locations/<POOL_REGION>/workerPools/<POOL>
+
+steps:
+  # 1. Protein Structure Viewer (Cloud Run Service)
+  - id: 'build-push-viewer'
+    name: 'docker:29-cli'
+    entrypoint: 'sh'
+    args: ['scripts/ci/build-image.sh', 'viewer']
+    env:
+      - 'PROJECT_ID=$PROJECT_ID'
+      - 'BUILD_TARGET=${_BUILD_TARGET}'
+      - 'REGION=${_REGION}'
+      - 'AR_REPO=${_AR_REPO}'
+      - 'IMAGE_TAG=${_IMAGE_TAG}'
+    waitFor: ['-']
+
+  - id: 'deploy-viewer'
+    name: 'gcr.io/google.com/cloudsdktool/google-cloud-cli:stable'
+    entrypoint: 'sh'
+    args: ['scripts/ci/deploy-cloudrun.sh', 'viewer']
+    env:
+      - 'PROJECT_ID=$PROJECT_ID'
+      - 'BUILD_TARGET=${_BUILD_TARGET}'
+      - 'REGION=${_REGION}'
+      - 'AR_REPO=${_AR_REPO}'
+      - 'BUCKET_NAME=${_BUCKET_NAME}'
+      - 'IMAGE_TAG=${_IMAGE_TAG}'
+    waitFor: ['build-push-viewer']
+
+  # 2. Unified Analysis Job (Cloud Run Job)
+  - id: 'build-push-analysis'
+    name: 'docker:29-cli'
+    entrypoint: 'sh'
+    args: ['scripts/ci/build-image.sh', 'analysis']
+    env:
+      - 'PROJECT_ID=$PROJECT_ID'
+      - 'BUILD_TARGET=${_BUILD_TARGET}'
+      - 'REGION=${_REGION}'
+      - 'AR_REPO=${_AR_REPO}'
+      - 'IMAGE_TAG=${_IMAGE_TAG}'
+    waitFor: ['-']
+
+  - id: 'deploy-analysis'
+    name: 'gcr.io/google.com/cloudsdktool/google-cloud-cli:stable'
+    entrypoint: 'sh'
+    args: ['scripts/ci/deploy-cloudrun.sh', 'analysis']
+    env:
+      - 'PROJECT_ID=$PROJECT_ID'
+      - 'BUILD_TARGET=${_BUILD_TARGET}'
+      - 'REGION=${_REGION}'
+      - 'AR_REPO=${_AR_REPO}'
+      - 'BUCKET_NAME=${_BUCKET_NAME}'
+      - 'MODEL_ENDPOINT_LOCATION=${_MODEL_ENDPOINT_LOCATION}'
+      - 'IMAGE_TAG=${_IMAGE_TAG}'
+    waitFor: ['build-push-analysis']
+
+  # 3. Pipeline Component Container Images (parallel)
+  - id: 'build-push-batch-launcher'
+    name: 'docker:29-cli'
+    entrypoint: 'sh'
+    args: ['scripts/ci/build-image.sh', 'launcher']
+    env:
+      - 'PROJECT_ID=$PROJECT_ID'
+      - 'BUILD_TARGET=${_BUILD_TARGET}'
+      - 'REGION=${_REGION}'
+      - 'AR_REPO=${_AR_REPO}'
+      - 'IMAGE_TAG=${_IMAGE_TAG}'
+    waitFor: ['-']
+
+  - id: 'build-push-af2-components'
+    name: 'docker:29-cli'
+    entrypoint: 'sh'
+    args: ['scripts/ci/build-image.sh', 'af2']
+    env:
+      - 'PROJECT_ID=$PROJECT_ID'
+      - 'BUILD_TARGET=${_BUILD_TARGET}'
+      - 'REGION=${_REGION}'
+      - 'AR_REPO=${_AR_REPO}'
+      - 'IMAGE_TAG=${_IMAGE_TAG}'
+      - 'AF2_VERSION=${_AF2_VERSION}'
+    waitFor: ['-']
+
+  - id: 'build-push-of3-components'
+    name: 'docker:29-cli'
+    entrypoint: 'sh'
+    args: ['scripts/ci/build-image.sh', 'of3']
+    env:
+      - 'PROJECT_ID=$PROJECT_ID'
+      - 'BUILD_TARGET=${_BUILD_TARGET}'
+      - 'REGION=${_REGION}'
+      - 'AR_REPO=${_AR_REPO}'
+      - 'IMAGE_TAG=${_IMAGE_TAG}'
+      - 'OF3_VERSION=${_OF3_VERSION}'
+    waitFor: ['-']
+
+  - id: 'build-push-boltz2-components'
+    name: 'docker:29-cli'
+    entrypoint: 'sh'
+    args: ['scripts/ci/build-image.sh', 'boltz2']
+    env:
+      - 'PROJECT_ID=$PROJECT_ID'
+      - 'BUILD_TARGET=${_BUILD_TARGET}'
+      - 'REGION=${_REGION}'
+      - 'AR_REPO=${_AR_REPO}'
+      - 'IMAGE_TAG=${_IMAGE_TAG}'
+    waitFor: ['-']
+
+  - id: 'build-push-esmfold2-components'
+    name: 'docker:29-cli'
+    entrypoint: 'sh'
+    args: ['scripts/ci/build-image.sh', 'esmfold2']
+    env:
+      - 'PROJECT_ID=$PROJECT_ID'
+      - 'BUILD_TARGET=${_BUILD_TARGET}'
+      - 'REGION=${_REGION}'
+      - 'AR_REPO=${_AR_REPO}'
+      - 'IMAGE_TAG=${_IMAGE_TAG}'
+    waitFor: ['-']
+
+  # 4. Protein Structure Prediction Agent (Agent Runtime)
+  - id: 'deploy-agent-runtime'
+    name: 'ghcr.io/astral-sh/uv:0.13.5-python3.13-trixie-slim@sha256:331fbb158258608b9391e802305a9a2c9e42d689435c1d98706647122a122ab0'
+    entrypoint: 'bash'
+    args: ['scripts/ci/deploy-agent.sh']
+    env:
+      - 'PROJECT_ID=$PROJECT_ID'
+      - 'BUILD_TARGET=${_BUILD_TARGET}'
+      - 'SKIP_AGENT=${_SKIP_AGENT}'
+      - 'IMAGE_TAG=${_IMAGE_TAG}'
+      - 'AGENT_RUNTIME_ID=${_AGENT_RUNTIME_ID}'
+      - 'MODEL_ENDPOINT_LOCATION=${_MODEL_ENDPOINT_LOCATION}'
+      - 'REGION=${_REGION}'
+      - 'ZONE=${_ZONE}'
+      - 'BUCKET_NAME=${_BUCKET_NAME}'
+      - 'DATABASES_BUCKET=${_DATABASES_BUCKET}'
+      - 'FILESTORE_ID=${_FILESTORE_ID}'
+      - 'FILESTORE_LOCATION=${_FILESTORE_LOCATION}'
+      - 'AR_REPO=${_AR_REPO}'
+      - 'FOLDRUN_VIEWER_URL=${_FOLDRUN_VIEWER_URL}'
+      - 'PIPELINES_SA_EMAIL=${_PIPELINES_SA_EMAIL}'
+      - 'BATCH_MSA_SA_EMAIL=${_BATCH_MSA_SA_EMAIL}'
+      - 'NETWORK_ID=${_NETWORK_ID}'
+      - 'SUBNET_ID=${_SUBNET_ID}'
+      - 'NETWORK_PROJECT_NUMBER=${_NETWORK_PROJECT_NUMBER}'
+      - 'AGENT_SA_EMAIL=${_AGENT_SA_EMAIL}'
+      - 'AF3_ENDPOINT=${_AF3_ENDPOINT}'
+      - 'AF3_MODEL_ID=${_AF3_MODEL_ID}'
+      - 'AF3_ENDPOINT_LOCATION=${_AF3_ENDPOINT_LOCATION}'
+      - 'STORAGE_BACKEND=${_STORAGE_BACKEND}'
+    waitFor:
+      - 'build-push-batch-launcher'
+      - 'build-push-af2-components'
+      - 'build-push-of3-components'
+      - 'build-push-boltz2-components'
+      - 'build-push-esmfold2-components'
+
+  # 5. [Optional] Register Agent with Gemini Enterprise
+  - id: 'register-agent'
+    name: 'ghcr.io/astral-sh/uv:0.13.5-python3.13-trixie-slim@sha256:331fbb158258608b9391e802305a9a2c9e42d689435c1d98706647122a122ab0'
+    entrypoint: 'bash'
+    args: ['scripts/ci/register-agent.sh']
+    env:
+      - 'PROJECT_ID=$PROJECT_ID'
+      - 'BUILD_TARGET=${_BUILD_TARGET}'
+      - 'SKIP_AGENT=${_SKIP_AGENT}'
+      - 'AGENT_RUNTIME_ID=${_AGENT_RUNTIME_ID}'
+      - 'GEMINI_ENTERPRISE_APP_ID=${_GEMINI_ENTERPRISE_APP_ID}'
+    waitFor: ['deploy-agent-runtime']
+
+  # 6. Data Download — handled locally by deploy-all.sh, not here.
+
+substitutions:
+  _REGION: us-central1
+  _ZONE: ""
+  _NETWORK_ID: ""
+  _SUBNET_ID: ""
+  _NETWORK_PROJECT_NUMBER: ""
+  _AR_REPO: foldrun-repo
+  _BUCKET_NAME: required_bucket_name
+  _DATABASES_BUCKET: required_databases_bucket_name
+  _FILESTORE_ID: foldrun-nfs
+  _FILESTORE_LOCATION: ""
+  _AGENT_SA_EMAIL: required_sa_email
+  _PIPELINES_SA_EMAIL: required_pipelines_sa_email
+  _BATCH_MSA_SA_EMAIL: ""
+  # Empty defaults inherit pinned versions from scripts/ci/versions.sh.
+  _AF2_VERSION: ""
+  _OF3_VERSION: ""
+  _BUILD_TARGET: "all"
+  _SKIP_AGENT: "false"
+  _IMAGE_TAG: "latest"
+  _MODEL_ENDPOINT_LOCATION: "global"
+  _AF3_ENDPOINT_LOCATION: ""
+  _FOLDRUN_VIEWER_URL: ""
+  _AGENT_RUNTIME_ID: ""
+  _GEMINI_ENTERPRISE_APP_ID: ""
+  _AF3_ENDPOINT: "auto"
+  _AF3_MODEL_ID: "auto"
+  _STORAGE_BACKEND: ""
+timeout: 3600s
+options:
+  logging: CLOUD_LOGGING_ONLY
+  # machineType and diskSizeGb are passed via gcloud flags by deploy-all.sh on
+  # default pools and omitted here because Cloud Build rejects them on private
+  # worker pools (configure >=8 vCPUs and >=200 GB disk on the pool itself).

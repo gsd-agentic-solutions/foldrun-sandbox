@@ -1,0 +1,203 @@
+# Copyright 2021 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Universal Alphafold Inference Pipeline with configurable FLEX_START scheduling."""
+
+import os
+
+from google_cloud_pipeline_components.v1.custom_job import create_custom_training_job_from_component
+from kfp import dsl
+
+from foldrun_app.core.pipeline_utils import resolve_boot_disk_type
+
+from .. import config
+from ..components import predict as PredictOp
+from ..components.batch_data_pipeline import create_af2_batch_data_pipeline_component
+from ..components.configure_run import create_configure_run_component
+
+
+def create_alphafold_inference_pipeline(strategy: str = "STANDARD", msa_method: str = "jackhmmer"):
+    """
+    Factory function to create AlphaFold pipeline with specified strategy.
+
+    Args:
+        strategy: Scheduling strategy for GPU tasks ('STANDARD' or 'FLEX_START').
+                  Note: Data pipeline uses STANDARD for CPU-only (jackhmmer) mode.
+                  FLEX_START is only applied to prediction and relaxation tasks.
+        msa_method: MSA search method - 'jackhmmer' (CPU) or 'mmseqs2' (GPU).
+                    When 'mmseqs2', data pipeline gets an L4 GPU for acceleration.
+    """
+    ConfigureRunOp = create_configure_run_component(config.BATCH_LAUNCHER_IMAGE)
+    batch_data_pipeline = create_af2_batch_data_pipeline_component(config.BATCH_LAUNCHER_IMAGE)
+
+    # Configure data pipeline hardware based on MSA method
+    dp_machine_type = (
+        config.MMSEQS2_DATA_PIPELINE_MACHINE_TYPE
+        if msa_method == "mmseqs2"
+        else config.DATA_PIPELINE_MACHINE_TYPE
+    )
+
+    @dsl.pipeline(
+        name="alphafold2-inference-pipeline",
+        description="AlphaFold inference using original data pipeline with configurable scheduling.",
+    )
+    def alphafold_inference_pipeline(
+        sequence_path: str,
+        project: str,
+        region: str,
+        max_template_date: str,
+        model_params_gcs_location: str,
+        model_preset: str = "monomer",
+        use_small_bfd: bool = True,
+        num_multimer_predictions_per_model: int = 5,
+        is_run_relax: str = "relax",
+    ):
+        """Universal Alphafold Inference Pipeline."""
+        # Note: Environment variables will be validated at runtime by the components
+
+        sequence_import = dsl.importer(
+            artifact_uri=sequence_path,
+            artifact_class=dsl.Artifact,
+            reimport=True,
+        ).set_display_name("Input FASTA")
+
+        run_config_task = (
+            ConfigureRunOp(
+                sequence=sequence_import.output,
+                model_preset=model_preset,
+                num_multimer_predictions_per_model=num_multimer_predictions_per_model,
+            )
+            .set_display_name("AF2 Configure Run")
+            .set_retry(
+                num_retries=2,
+                backoff_duration="30s",
+                backoff_factor=2.0,
+            )
+        )
+
+        # Include MMseqs2 database paths in metadata
+        db_metadata = {
+            "uniref90": config.UNIREF90_PATH,
+            "mgnify": config.MGNIFY_PATH,
+            "bfd": config.BFD_PATH,
+            "small_bfd": config.SMALL_BFD_PATH,
+            "uniref30": config.UNIREF30_PATH,
+            "pdb70": config.PDB70_PATH,
+            "pdb_mmcif": config.PDB_MMCIF_PATH,
+            "pdb_obsolete": config.PDB_OBSOLETE_PATH,
+            "pdb_seqres": config.PDB_SEQRES_PATH,
+            "uniprot": config.UNIPROT_PATH,
+            "uniref90_mmseqs": config.UNIREF90_MMSEQS_PATH,
+            "mgnify_mmseqs": config.MGNIFY_MMSEQS_PATH,
+            "small_bfd_mmseqs": config.SMALL_BFD_MMSEQS_PATH,
+        }
+
+        ref_databases_import = dsl.importer(
+            artifact_uri=config.NFS_MOUNT_POINT,
+            artifact_class=dsl.Dataset,
+            reimport=False,
+            metadata=db_metadata,
+        ).set_display_name("AF2 Reference Databases")
+
+        # Data pipeline: CPU-only for jackhmmer, GPU for mmseqs2 on Cloud Batch.
+        # Consumes sequence_import + model_preset directly so MSA search launches
+        # immediately in parallel with ConfigureRunOp.
+        data_pipeline_task = batch_data_pipeline(
+            sequence=sequence_import.output,
+            ref_databases=ref_databases_import.output,
+            project=project,
+            region=region,
+            zone=config.GCP_ZONE,
+            cache_bucket=config.GCS_BUCKET_NAME or "",
+            worker_image=config.ALPHAFOLD_COMPONENTS_IMAGE or "",
+            machine_type=dp_machine_type,
+            instance_template_url=config.BATCH_INSTANCE_TEMPLATE_URL or "",
+            filestore_ip=config.NFS_SERVER or "",
+            nfs_share=config.NFS_PATH or "",
+            nfs_mount=config.NFS_MOUNT_POINT,
+            nfs_mount_options=config.NFS_MOUNT_OPTIONS,
+            nfs_read_ahead_kb=config.NFS_READ_AHEAD_KB,
+            use_small_bfd=use_small_bfd,
+            max_template_date=max_template_date,
+            msa_method=msa_method,
+            model_preset=model_preset,
+            is_gpu=(msa_method == "mmseqs2"),
+            enable_flex_start=(strategy == "FLEX_START" and msa_method == "mmseqs2"),
+            batch_msa_sa_email=config.BATCH_MSA_SA_EMAIL or "",
+            dws_max_wait_hours=config.DWS_MAX_WAIT_HOURS,
+        ).set_display_name("AF2 Data Pipeline")
+
+        data_pipeline_task.set_retry(
+            num_retries=2,
+            backoff_duration="60s",
+            backoff_factor=2.0,
+        )
+
+        # Per-task max wait for GPU provisioning via DWS.
+        # Configurable via DWS_MAX_WAIT_HOURS env var (default: 168h / 7 days).
+        # STANDARD strategy always uses 24h (minimum sensible timeout).
+        # NOTE: This timeout applies independently to each fused predict+relax task,
+        # not to the pipeline as a whole. A monomer pipeline has 5 GPU tasks,
+        # a multimer up to 25 (5 models x 5 seeds). With parallelism=5, tasks
+        # batch sequentially. Consider reducing to 24-48h per task if sustained
+        # GPU shortages cause pipelines to hang silently.
+        flex_wait_secs = config.DWS_MAX_WAIT_HOURS * 3600
+        max_wait = f"{flex_wait_secs}s" if strategy == "FLEX_START" else "86400s"
+
+        predict_machine_type = os.environ.get("PREDICT_MACHINE_TYPE", "g2-standard-12")
+        JobPredictOp = create_custom_training_job_from_component(
+            PredictOp,
+            display_name="AF2 Predict",
+            machine_type=predict_machine_type,
+            boot_disk_type=resolve_boot_disk_type(predict_machine_type),
+            accelerator_type=os.environ.get("PREDICT_ACCELERATOR_TYPE", "NVIDIA_L4"),
+            accelerator_count=int(os.environ.get("PREDICT_ACCELERATOR_COUNT", "1")),
+            strategy=strategy,
+            max_wait_duration=max_wait,
+        )
+
+        model_parameters = dsl.importer(
+            artifact_uri=model_params_gcs_location, artifact_class=dsl.Artifact, reimport=True
+        ).set_display_name("Model parameters")
+
+        with dsl.ParallelFor(
+            items=run_config_task.outputs["model_runners"], name="model-predict"
+        ) as model_runner:
+            model_predict_task = JobPredictOp(  # noqa: F841
+                project=project,
+                location=region,
+                model_features=data_pipeline_task.outputs["features"],
+                model_params=model_parameters.output,
+                model_name=model_runner.model_name,  # type: ignore
+                prediction_index=model_runner.prediction_index,  # type: ignore
+                run_multimer_system=run_config_task.outputs["run_multimer_system"],
+                num_ensemble=run_config_task.outputs["num_ensemble"],
+                random_seed=model_runner.random_seed,  # type: ignore
+                tf_force_unified_memory=config.TF_FORCE_UNIFIED_MEMORY,
+                xla_python_client_mem_fraction=config.XLA_PYTHON_CLIENT_MEM_FRACTION,
+                is_run_relax=is_run_relax,
+                relax_use_gpu=True,
+            ).set_retry(
+                num_retries=2,
+                backoff_duration="60s",
+                backoff_factor=2.0,
+            )
+
+    return alphafold_inference_pipeline
+
+
+# Create default pipeline with STANDARD strategy when launcher image is configured
+alphafold_inference_pipeline = (
+    create_alphafold_inference_pipeline("STANDARD") if config.BATCH_LAUNCHER_IMAGE else None
+)
