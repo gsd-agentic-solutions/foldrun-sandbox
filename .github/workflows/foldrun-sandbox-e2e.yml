@@ -135,7 +135,6 @@ jobs:
             --project="${{ vars.GCP_PROJECT_ID }}" \
             --zone="${{ vars.GCP_ZONE }}" \
             --ssh-key-expire-after=10m \
-            --tunnel-through-iap \
             --command="
               set -e
               DEV_PATH=\$(lsblk -dpno NAME,TYPE | awk '\$2==\"disk\" {print \$1}' | tail -n 1)
