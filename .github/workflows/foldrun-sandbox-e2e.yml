@@ -1,0 +1,193 @@
+name: FoldRun Sandbox End-to-End Runner
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_batch_job:
+        description: 'Submit Cloud Batch NFS test job'
+        type: boolean
+        default: true
+      run_hdml_hydration_and_ro:
+        description: 'Run throttled Hyperdisk ML hydration, snapshot & READ_ONLY_MANY test'
+        type: boolean
+        default: false
+      cleanup_after_test:
+        description: 'Delete temporary sandbox VM, disks, snapshot & Filestore after test'
+        type: boolean
+        default: false
+
+concurrency:
+  group: foldrun-sandbox-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  run-sandbox-e2e:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Authenticate to Google Cloud via WIF
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ secrets.WIF_PROVIDER }}
+          service_account: ${{ secrets.WIF_SERVICE_ACCOUNT }}
+
+      - name: Set up gcloud CLI
+        uses: google-github-actions/setup-gcloud@v2
+
+      - name: Submit Cloud Batch NFS Test Job
+        if: ${{ inputs.run_batch_job }}
+        run: |
+          set -e
+          NFS_IP=$(gcloud filestore instances describe foldrun-sandbox-nfs \
+            --project="${{ vars.GCP_PROJECT_ID }}" \
+            --region="${{ vars.GCP_REGION }}" \
+            --format="value(networks.ipAddresses[0])")
+
+          cat <<EOF > /tmp/batch-msa-nfs-test.json
+          {
+            "taskGroups": [
+              {
+                "taskCount": 1,
+                "parallelism": 1,
+                "taskSpec": {
+                  "runnables": [
+                    {
+                      "script": {
+                        "text": "set -e; mkdir -p /mnt/nfs; mount -t nfs4 -o rsize=1048576,wsize=524288,nconnect=4 ${NFS_IP}:/foldrundata /mnt/nfs; echo 'gh-actions-msa-ok' > /mnt/nfs/gh_test.txt; cat /mnt/nfs/gh_test.t
+xt"
+                      }
+                    }
+                  ],
+                  "computeResource": {
+                    "cpuMilli": 4000,
+                    "memoryMib": 16384
+                  },
+                  "maxRunDuration": "600s"
+                }
+              }
+            ],
+            "allocationPolicy": {
+              "network": {
+                "networkInterfaces": [
+                  {
+                    "network": "projects/${{ vars.GCP_PROJECT_ID }}/global/networks/${{ vars.VPC_NAME }}",
+                    "subnetwork": "projects/${{ vars.GCP_PROJECT_ID }}/regions/${{ vars.GCP_REGION }}/subnetworks/${{ vars.SUBNET_NAME }}"
+                  }
+                ]
+              },
+              "serviceAccount": {
+                "email": "${{ vars.BATCH_SA_EMAIL }}"
+              }
+            },
+            "logsPolicy": {
+              "destination": "CLOUD_LOGGING"
+            }
+          }
+          EOF
+
+          JOB_NAME="foldrun-msa-gh-${GITHUB_RUN_NUMBER}"
+          gcloud batch jobs submit "${JOB_NAME}" \
+            --project="${{ vars.GCP_PROJECT_ID }}" \
+            --location="${{ vars.GCP_REGION }}" \
+            --config="/tmp/batch-msa-nfs-test.json"
+
+          echo "Submitted Cloud Batch job: ${JOB_NAME}"
+
+      - name: Run Throttled Hyperdisk ML Hydration, Snapshot & READ_ONLY_MANY Check
+        if: ${{ inputs.run_hdml_hydration_and_ro }}
+        run: |
+          set -e
+          DISK_SRC="foldrun-hdml-gh-src-${GITHUB_RUN_NUMBER}"
+          SNAP_NAME="foldrun-hdml-gh-snap-${GITHUB_RUN_NUMBER}"
+          DISK_RO="foldrun-hdml-gh-ro-${GITHUB_RUN_NUMBER}"
+          VM_NAME="foldrun-hdml-gh-vm-${GITHUB_RUN_NUMBER}"
+
+          echo "gh-hdml-test-payload" > /tmp/sample_db.txt
+          gcloud storage cp /tmp/sample_db.txt "gs://${{ vars.DATA_BUCKET }}/test-db/sample_db.txt" \
+            --project="${{ vars.GCP_PROJECT_ID }}"
+
+          gcloud compute disks create "${DISK_SRC}" \
+            --project="${{ vars.GCP_PROJECT_ID }}" \
+            --zone="${{ vars.GCP_ZONE }}" \
+            --type="hyperdisk-ml" \
+            --size="100GB" \
+            --provisioned-throughput="1200"
+
+          gcloud compute instances create "${VM_NAME}" \
+            --project="${{ vars.GCP_PROJECT_ID }}" \
+            --zone="${{ vars.GCP_ZONE }}" \
+            --machine-type="n4-standard-8" \
+            --network-interface="network=${{ vars.VPC_NAME }},subnet=${{ vars.SUBNET_NAME }}" \
+            --service-account="${{ vars.BATCH_SA_EMAIL }}" \
+            --scopes="https://www.googleapis.com/auth/cloud-platform"
+
+          gcloud compute instances attach-disk "${VM_NAME}" \
+            --project="${{ vars.GCP_PROJECT_ID }}" \
+            --zone="${{ vars.GCP_ZONE }}" \
+            --disk="${DISK_SRC}"
+
+          gcloud compute ssh "${VM_NAME}" \
+            --project="${{ vars.GCP_PROJECT_ID }}" \
+            --zone="${{ vars.GCP_ZONE }}" \
+            --ssh-key-expire-after=10m \
+            --command="
+              set -e
+              DEV_PATH=\$(lsblk -dpno NAME,TYPE | awk '\$2==\"disk\" {print \$1}' | tail -n 1)
+              sudo mkfs.ext4 -F \"\$DEV_PATH\"
+              sudo mkdir -p /mnt/hdml
+              sudo mount -o defaults,noatime \"\$DEV_PATH\" /mnt/hdml
+              sudo chown -R \$USER:\$USER /mnt/hdml
+              gcloud config configurations create hdml-throttle --quiet || true
+              gcloud config set storage/process_count 2 --configuration=hdml-throttle
+              gcloud config set storage/thread_count 2 --configuration=hdml-throttle
+              gcloud storage cp -r \"gs://${{ vars.DATA_BUCKET }}/test-db/*\" /mnt/hdml/ --configuration=hdml-throttle
+              sudo umount /mnt/hdml
+            "
+
+          gcloud compute instances detach-disk "${VM_NAME}" \
+            --project="${{ vars.GCP_PROJECT_ID }}" \
+            --zone="${{ vars.GCP_ZONE }}" \
+            --disk="${DISK_SRC}"
+
+          gcloud compute snapshots create "${SNAP_NAME}" \
+            --project="${{ vars.GCP_PROJECT_ID }}" \
+            --source-disk="${DISK_SRC}" \
+            --source-disk-zone="${{ vars.GCP_ZONE }}"
+
+          gcloud compute disks create "${DISK_RO}" \
+            --project="${{ vars.GCP_PROJECT_ID }}" \
+            --zone="${{ vars.GCP_ZONE }}" \
+            --type="hyperdisk-ml" \
+            --source-snapshot="${SNAP_NAME}" \
+            --provisioned-throughput="1200"
+
+          gcloud compute disks update "${DISK_RO}" \
+            --project="${{ vars.GCP_PROJECT_ID }}" \
+            --zone="${{ vars.GCP_ZONE }}" \
+            --access-mode="READ_ONLY_MANY"
+
+          gcloud compute disks describe "${DISK_RO}" \
+            --project="${{ vars.GCP_PROJECT_ID }}" \
+            --zone="${{ vars.GCP_ZONE }}" \
+            --format="yaml(name,type,accessMode,provisionedThroughput)"
+
+      - name: Clean Up Temporary Sandbox Resources
+        if: ${{ inputs.cleanup_after_test }}
+        run: |
+          gcloud compute instances delete "foldrun-hdml-gh-vm-${GITHUB_RUN_NUMBER}" \
+            --project="${{ vars.GCP_PROJECT_ID }}" \
+            --zone="${{ vars.GCP_ZONE }}" \
+            --quiet || true
+          gcloud compute disks delete "foldrun-hdml-gh-ro-${GITHUB_RUN_NUMBER}" "foldrun-hdml-gh-src-${GITHUB_RUN_NUMBER}" \
+            --project="${{ vars.GCP_PROJECT_ID }}" \
+            --zone="${{ vars.GCP_ZONE }}" \
+            --quiet || true
+          gcloud compute snapshots delete "foldrun-hdml-gh-snap-${GITHUB_RUN_NUMBER}" \
+            --project="${{ vars.GCP_PROJECT_ID }}" \
+            --quiet || true
