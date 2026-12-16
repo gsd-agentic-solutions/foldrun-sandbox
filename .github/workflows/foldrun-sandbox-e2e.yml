@@ -59,8 +59,7 @@ jobs:
                   "runnables": [
                     {
                       "script": {
-                        "text": "set -e; mkdir -p /mnt/nfs; mount -t nfs4 -o rsize=1048576,wsize=524288,nconnect=4 ${NFS_IP}:/foldrundata /mnt/nfs; echo 'gh-actions-msa-ok' > /mnt/nfs/gh_test.txt; cat /mnt/nfs/gh_test.t
-xt"
+                        "text": "set -e; mkdir -p /mnt/nfs; mount -t nfs4 -o rsize=1048576,wsize=524288,nconnect=4 ${NFS_IP}:/foldrundata /mnt/nfs; echo 'gh-actions-msa-ok' > /mnt/nfs/gh_test.txt; cat /mnt/nfs/gh_test.txt"
                       }
                     }
                   ],
@@ -191,3 +190,4 @@ xt"
           gcloud compute snapshots delete "foldrun-hdml-gh-snap-${GITHUB_RUN_NUMBER}" \
             --project="${{ vars.GCP_PROJECT_ID }}" \
             --quiet || true
+
